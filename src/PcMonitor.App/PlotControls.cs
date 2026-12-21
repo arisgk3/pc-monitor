@@ -58,7 +58,7 @@ public sealed class TempPlot : WpfPlot
         p.Axes.Left.Label.Text = "\u00b0C";
         p.Axes.Bottom.Label.Text = "minutes ago";
         p.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericFixedInterval(1);
-        p.Axes.SetLimits(-5, 0, 20, Math.Max(80, triggerC + 10));
+        p.Axes.SetLimits(-5, 0, 20, w.TopC(triggerC));
         Refresh();
     }
 }

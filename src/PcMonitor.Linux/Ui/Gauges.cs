@@ -236,7 +236,7 @@ public sealed class TempPlot : Plot
 
     public override void Render(DrawingContext dc)
     {
-        Axes(dc, -5, 0, 1, 20, Math.Max(80, TriggerC + 10), 20, "minutes ago", "\u00b0C");
+        Axes(dc, -5, 0, 1, 20, (Source ?? new ChartWindow()).TopC(TriggerC), 20, "minutes ago", "\u00b0C");
         TriggerLine(dc, At(-5, TriggerC), At(0, TriggerC));
         if (Source is null) return;
         var (x, cpu, gpu) = Source.Series(DateTime.UtcNow);

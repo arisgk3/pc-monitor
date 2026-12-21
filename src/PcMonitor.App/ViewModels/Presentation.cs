@@ -43,6 +43,13 @@ public sealed class ChartWindow
     public (double[] X, double[] Cpu, double[] Gpu) Series(DateTime now) =>
         (_pts.Select(p => (p.At - now).TotalMinutes).ToArray(),
          _pts.Select(p => p.Cpu).ToArray(), _pts.Select(p => p.Gpu).ToArray());
+
+    /// <summary>Top of the temperature axis: at least 80 and the trigger plus 10, raised to the hottest reading plus 2, rounded up to a 20 gridline.</summary>
+    public double TopC(double triggerC)
+    {
+        var hottest = _pts.SelectMany(p => new[] { p.Cpu, p.Gpu }).Where(double.IsFinite).DefaultIfEmpty(double.NegativeInfinity).Max();
+        return Math.Ceiling(Math.Max(80, Math.Max(triggerC + 10, hottest + 2)) / 20) * 20;
+    }
 }
 
 /// <summary>The dashboard's one-line answer: are the fans keeping things cool, and in what mode.</summary>
