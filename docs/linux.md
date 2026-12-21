@@ -65,6 +65,13 @@ Close other fan software first (fancontrol, CoolerControl, thinkfan, nbfc): two 
   ```
 
   Also remove `nct6683` from `/etc/conf.d/lm_sensors` or `/etc/modules-load.d` if it is listed there. This driver is not part of Linux and not ours.
+- **AMD Radeon RX 7000 or newer, graphics card fan "read only":** these cards let a program set the fan only with AMD overdrive on, which is a kernel parameter. It is the value the driver uses now with bit `0x4000` added. This prints it:
+
+  ```sh
+  printf '0x%x\n' $(( $(cat /sys/module/amdgpu/parameters/ppfeaturemask) | 0x4000 ))
+  ```
+
+  Add `amdgpu.ppfeaturemask=<value>` to the kernel command line, with the printed value, and restart. This also unlocks the card's overclocking controls. Support for these cards is not yet tested on real hardware.
 - **Laptop:** many do not let the system control their fans. PC Monitor then only shows temperatures, which is the expected result and not a fault.
 - **ASUS laptop, fans "full speed or automatic only":** the firmware only lets programs switch each fan between full speed and its own automatic curve. Full mode and the safety rule use full speed; otherwise the laptop runs them. Auto-configure leaves them out. A fan whose switch the firmware refuses (on some models the GPU fan) is left automatic after three tries.
 - **ThinkPad:** control is off by default. Put `options thinkpad_acpi fan_control=1` in `/etc/modprobe.d/thinkpad_acpi.conf` and restart.

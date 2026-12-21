@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using PcMonitor.Core.Hardware;
 
 namespace PcMonitor.Linux.Hw;
@@ -14,8 +16,14 @@ public sealed class LinuxBackend : IHardwareBackend
     private const int SwitchFull = 0, SwitchAuto = 2;
 
     /// <param name="Switch">An on/off fan: it has pwmN_enable but no pwmN, so it only knows full speed and automatic.</param>
-    private sealed record Fan(string Id, string Name, FanKind Kind, string Dir, int N, bool Pwm, int Nv = -1, bool Switch = false)
+    /// <param name="Curve">An AMD card with overdrive on: it is set through its fan curve, and its pwmN is never written.</param>
+    /// <param name="NeedsOverdrive">An AMD card that refuses pwmN and has no fan curve because overdrive is off.</param>
+    private sealed record Fan(string Id, string Name, FanKind Kind, string Dir, int N, bool Pwm, int Nv = -1, bool Switch = false,
+        bool Curve = false, bool NeedsOverdrive = false)
     {
+        public string CurveFile => Path.Combine(Dir, "device/gpu_od/fan_ctrl/fan_curve");
+        /// <summary>Newer cards only: lets the card stop the fan while it is cool, whatever the curve says.</summary>
+        public string ZeroRpmFile => Path.Combine(Dir, "device/gpu_od/fan_ctrl/fan_zero_rpm_enable");
         public string File(string suffix = "") => Path.Combine(Dir, "pwm" + N + suffix);
         public string Rpm => Path.Combine(Dir, $"fan{N}_input");
     }
@@ -27,6 +35,7 @@ public sealed class LinuxBackend : IHardwareBackend
     private readonly IReadOnlyDictionary<string, string>? _names;
     private readonly Func<string, string?>? _remote;
     private readonly string? _state;
+    private readonly Action<string, string> _write;
     private readonly bool _canWrite;
     private readonly LinuxNvml _nv;
     private readonly Action<string>? _log;
@@ -34,7 +43,7 @@ public sealed class LinuxBackend : IHardwareBackend
     private readonly List<Fan> _fans = [];
     private readonly Dictionary<string, Original> _originals = [];
     private readonly Dictionary<string, int> _refused = [];
-    /// <summary>The last value written to each on/off fan's switch.</summary>
+    /// <summary>The last value written to each on/off fan's switch, or committed to each fan curve.</summary>
     private readonly Dictionary<string, int> _switched = [];
     private readonly object _lock = new();
     private readonly string? _gpuDir;
@@ -45,9 +54,11 @@ public sealed class LinuxBackend : IHardwareBackend
     /// <param name="remote">Sends one command to the helper; returns null when it worked, else the reason.</param>
     /// <param name="canWrite">False: show the fans but leave them alone (no helper).</param>
     /// <param name="state">Helper only: file that remembers the originals, so a killed helper can still put them back.</param>
+    /// <param name="write">Tests only: sees each write to the graphics card's fan curve files, which a plain file would not keep.</param>
     public LinuxBackend(string root = "/", IReadOnlyDictionary<string, string>? names = null, Func<string, string?>? remote = null,
-        bool canWrite = true, string? state = null, Action<string>? log = null)
+        bool canWrite = true, string? state = null, Action<string>? log = null, Action<string, string>? write = null)
     {
+        _write = write ?? Sys.Write;
         (_root, _names, _remote, _canWrite, _state, _log) = (root, names, remote, canWrite, state, log);
         _nv = new LinuxNvml(root, log);
         var chips = Chips();
@@ -63,13 +74,15 @@ public sealed class LinuxBackend : IHardwareBackend
 
         if (_cpuTemps.Length == 0) _diag.Add("No CPU temperature found. Run: sudo modprobe coretemp (Intel) or sudo modprobe k10temp (AMD).");
         if (_fans.Count == 0) _diag.Add("No fans found. On a desktop run sudo sensors-detect (package lm-sensors); many laptops hide their fans from the system.");
-        else if (!_fans.Any(f => f.Pwm)) _diag.Add("This PC shows its fan speeds but does not let programs change them.");
-        else if (!canWrite) _diag.Add("The helper that moves the fans is not running, so the fans stay automatic. Run: sudo systemctl "
+        else if (!_fans.Any(f => f.Pwm || f.NeedsOverdrive)) _diag.Add("This PC shows its fan speeds but does not let programs change them.");
+        else if (!canWrite && _fans.Any(f => f.Pwm)) _diag.Add("The helper that moves the fans is not running, so the fans stay automatic. Run: sudo systemctl "
             // The Arch package has one service per user id; install.sh writes a single one.
             + (File.Exists("/usr/lib/systemd/system/pc-monitor-helper@.service") ? "enable --now pc-monitor-helper@$(id -u)" : "start pc-monitor-helper") + ", then restart PC Monitor.");
         // The kernel's nct6683 driver calls its chip nct6687 too, but the device keeps the driver's name.
         if (_fans.Any(f => !f.Pwm && f.Id.Contains("nct6683")))
             _diag.Add("The case fans are read only because Linux loaded the driver nct6683. Many MSI boards need the driver nct6687d instead; see docs/linux.md.");
+        if (_fans.Any(f => f.NeedsOverdrive))
+            _diag.Add("The AMD graphics card's fan can be controlled only with AMD overdrive on, so it is read only; see docs/linux.md.");
         if (_fans.Any(f => f.Switch))
             _diag.Add("This laptop's fans can only be switched between full speed and automatic. Full mode and the safety rule run them at full speed; "
                 + "otherwise the laptop's own fan curve runs them. Auto-configure leaves them out.");
@@ -152,11 +165,15 @@ public sealed class LinuxBackend : IHardwareBackend
             if (!File.Exists(Path.Combine(dir, $"fan{n}_input"))) continue; // a control without a speed reading cannot be tested for its stall speed
             var name = Sys.Text(Path.Combine(dir, $"fan{n}_label")) is { Length: > 0 } l ? l : gpu ? "GPU Fan" : $"Fan #{n}";
             if (_fans.Any(f => f.Name == name)) name += $" ({chip})";
-            var pwm = OwnerCanWrite(Path.Combine(dir, "pwm" + n));
+            var fan = new Fan($"{id}/fan{n}", name, gpu ? FanKind.Gpu : FanKind.Motherboard, dir, n, false);
+            // RX 7000 and newer (power controller 13 and up) show a writable pwmN and then refuse every write to it.
+            var curve = chip == "amdgpu" && OwnerCanWrite(fan.CurveFile);
+            var locked = !curve && chip == "amdgpu" && Sys.Number(Path.Combine(dir, "device/ip_discovery/die/0/MP1/0/major")) >= 13;
+            var pwm = !curve && !locked && OwnerCanWrite(Path.Combine(dir, "pwm" + n));
             // ASUS laptops (asus-wmi) have no speed setting, only a switch between full speed and automatic. Other drivers
             // may give pwmN_enable other meanings, so the switch is only trusted on this one.
             var on = !pwm && chip == "asus" && OwnerCanWrite(Path.Combine(dir, $"pwm{n}_enable"));
-            _fans.Add(new Fan($"{id}/fan{n}", name, gpu ? FanKind.Gpu : FanKind.Motherboard, dir, n, pwm || on, Switch: on));
+            _fans.Add(fan with { Pwm = pwm || on || curve, Switch = on, Curve = curve, NeedsOverdrive = locked });
         }
     }
 
@@ -234,6 +251,7 @@ public sealed class LinuxBackend : IHardwareBackend
             if (!_canWrite || _refused.GetValueOrDefault(fanId) >= GiveUpAfter) return;
             if (_remote is not null) { SetRemote(f, pct); return; }
             if (f.Nv >= 0) { Remember(fanId, new Original(2, 0)); _nv.SetFan(f.Nv, pct); return; }
+            if (f.Curve) { SetCurve(f, pct); return; }
             if (f.Switch)
             {
                 var want = pct >= 99.5 ? SwitchFull : SwitchAuto;
@@ -251,6 +269,46 @@ public sealed class LinuxBackend : IHardwareBackend
             if (Sys.Number(f.File("_enable")) is { } e && e != 1) Sys.Write(f.File("_enable"), 1);
             Sys.Write(f.File(), (int)Math.Round(pct * 2.55));
         }
+    }
+
+    private void SetCurve(Fan f, double pct)
+    {
+        var (want, now) = FlatCurve(f, pct);
+        var held = _switched.GetValueOrDefault(f.Id, -1);
+        // Read back every time, since sleep can reset both. What was never committed is written even if it reads back right.
+        var stops = File.Exists(f.ZeroRpmFile) && (held < 0 || Sys.Text(f.ZeroRpmFile)?.Split('\n').ElementAtOrDefault(1)?.Trim() != "0");
+        var differs = held != want.Percent || !now.SequenceEqual(want.Points);
+        if (!stops && !differs) return;
+        // Automatic is the only state to go back to. Remembered before the first write, for a helper killed halfway.
+        Remember(f.Id, new Original(2, 0));
+        _switched.Remove(f.Id);
+        if (stops) Commit(f.ZeroRpmFile, "0");
+        if (differs) Commit(f.CurveFile, want.Points);
+        _switched[f.Id] = want.Percent;
+    }
+
+    /// <summary>The curve that holds one speed at every temperature, as the lines to write, and the curve the card has now.</summary>
+    private static ((int Percent, string[] Points) Want, string[] Now) FlatCurve(Fan f, double pct)
+    {
+        var text = Sys.Text(f.CurveFile) ?? "";
+        var now = Regex.Matches(text, @"^(\d+): (\d+)C (\d+)%", RegexOptions.Multiline)
+            .Select(m => $"{m.Groups[1]} {m.Groups[2]} {m.Groups[3]}").ToArray();
+        var temp = Regex.Match(text, @"hotspot temp\): (\d+)C (\d+)C");
+        var speed = Regex.Match(text, @"fan speed\): (\d+)% (\d+)%");
+        if (now.Length == 0 || !temp.Success || !speed.Success) throw new IOException("Cannot read the fan curve in " + f.CurveFile);
+        static int Value(Match m, int group) => int.Parse(m.Groups[group].Value, CultureInfo.InvariantCulture);
+        var percent = Math.Clamp((int)Math.Round(pct), Value(speed, 1), Value(speed, 2));
+        var (low, high) = (Value(temp, 1), Value(temp, 2));
+        var points = Enumerable.Range(0, now.Length).Select(i => FormattableString.Invariant(
+            $"{i} {(int)Math.Round(low + (high - low) * (double)i / Math.Max(1, now.Length - 1))} {percent}")).ToArray();
+        return ((percent, points), now);
+    }
+
+    /// <summary>The card takes a change in two steps: the new values, each in its own write, then "c" to apply them.</summary>
+    private void Commit(string file, params string[] values)
+    {
+        foreach (var v in values) _write(file, v);
+        _write(file, "c");
     }
 
     private void SetRemote(Fan f, double pct)
@@ -292,6 +350,14 @@ public sealed class LinuxBackend : IHardwareBackend
     private void PutBack(Fan f, Original o, bool failSafe)
     {
         if (f.Nv >= 0) { _nv.AutoFan(f.Nv); return; }
+        if (f.Curve)
+        {
+            _switched.Remove(f.Id);
+            try { Commit(f.CurveFile, "r"); }
+            catch { Commit(f.CurveFile, FlatCurve(f, 100).Want.Points); throw; }
+            finally { if (File.Exists(f.ZeroRpmFile)) Commit(f.ZeroRpmFile, "r"); }
+            return;
+        }
         try
         {
             if (o.Automatic) Sys.Write(f.File("_enable"), o.Enable!.Value);

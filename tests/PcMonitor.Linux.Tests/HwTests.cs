@@ -30,6 +30,35 @@ public sealed class FakePc : IDisposable
         Put("sys/class/hwmon/hwmon2/name", "amdgpu"); Put("sys/class/hwmon/hwmon2/temp1_input", "51000");
         Put("sys/class/hwmon/hwmon2/device/gpu_busy_percent", "12"); Put("sys/class/hwmon/hwmon2/freq1_input", "1500000000");
     }
+    public const string Amd = "sys/class/hwmon/hwmon2/", Curve = Amd + "device/gpu_od/fan_ctrl/fan_curve",
+        ZeroRpm = Amd + "device/gpu_od/fan_ctrl/fan_zero_rpm_enable";
+    /// <summary>Gives the amdgpu chip a fan: its pwm files, the version of its power controller and, with overdrive on, its curve.</summary>
+    public FakePc AmdFan(int mp1, bool overdrive = false, bool zeroRpm = false)
+    {
+        Put(Amd + "fan1_input", "700"); Put(Amd + "pwm1", "102"); Put(Amd + "pwm1_enable", "2");
+        Put(Amd + "device/ip_discovery/die/0/MP1/0/major", mp1 + "\n");
+        if (overdrive) Put(Curve, CurveText(new string[5]));
+        if (zeroRpm) Put(ZeroRpm, ZeroText("1"));
+        return this;
+    }
+    static string CurveText(string?[] points) => "OD_FAN_CURVE:\n" + string.Concat(points.Select((p, i) => $"{i}: {p ?? "0C 0%"}\n"))
+        + "OD_RANGE:\nFAN_CURVE(hotspot temp): 25C 100C\nFAN_CURVE(fan speed): 20% 100%\n";
+    static string ZeroText(string v) => $"OD_FAN_ZERO_RPM_ENABLE:\n{v}\nOD_RANGE:\nZERO_RPM_ENABLE: 0 1\n";
+    /// <summary>Every write to the curve files, in order, as "file value".</summary>
+    public List<string> Writes { get; } = [];
+    private readonly string?[] _points = new string?[5];
+    /// <summary>Takes a write the way the driver does: the file then reads back the new table, not what was written.</summary>
+    public void Driver(string path, string value)
+    {
+        var file = Path.GetFileName(path);
+        Writes.Add(file + " " + value);
+        if (file == "fan_zero_rpm_enable") { if (value != "c") File.WriteAllText(path, ZeroText(value == "r" ? "1" : value)); return; }
+        if (value == "c") return;
+        var p = value.Split(' ');
+        if (value == "r") Array.Clear(_points); else _points[int.Parse(p[0])] = $"{p[1]}C {p[2]}%";
+        File.WriteAllText(path, CurveText(_points));
+    }
+
     private void Laptop()
     {
         Put("sys/class/hwmon/hwmon0/name", "k10temp");
@@ -222,6 +251,174 @@ public class LinuxBackendTests
         Assert.Empty(loop.Warnings);
         Assert.Equal(enable, pc.Get(FakePc.Asus + "pwm1_enable"));
         Assert.Equal(enable, pc.Get(FakePc.Asus + "pwm2_enable"));
+    }
+
+    const string Gpu = "amdgpu/fan1";
+    static string[] Flat(int pct) =>
+        [$"fan_curve 0 25 {pct}", $"fan_curve 1 44 {pct}", $"fan_curve 2 62 {pct}", $"fan_curve 3 81 {pct}", $"fan_curve 4 100 {pct}", "fan_curve c"];
+    static readonly string[] CurveAuto = ["fan_curve r", "fan_curve c"], ZeroOff = ["fan_zero_rpm_enable 0", "fan_zero_rpm_enable c"],
+        ZeroAuto = ["fan_zero_rpm_enable r", "fan_zero_rpm_enable c"];
+
+    static void PwmUntouched(FakePc pc) => Assert.Equal(("102", "2"), (pc.Get(FakePc.Amd + "pwm1"), pc.Get(FakePc.Amd + "pwm1_enable")));
+
+    [Fact]
+    public void AnOverdriveAmdCardIsSetThroughItsFanCurve()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13, overdrive: true);
+        var hw = new LinuxBackend(pc.Root, write: pc.Driver);
+        Assert.True(hw.Fans.Single(f => f.Id == Gpu).Controllable);
+        hw.SetDuty(Gpu, 49.6);
+        Assert.Equal(Flat(50), pc.Writes);
+        Assert.Equal(40, hw.Read().FanDutyPct[Gpu]); // still from pwm1
+        pc.Writes.Clear();
+        hw.SetDuty(Gpu, 50);
+        Assert.Empty(pc.Writes); // the curve already matches
+        hw.SetDuty(Gpu, 0);
+        Assert.Equal(Flat(20), pc.Writes); // the card's lowest speed
+        pc.Writes.Clear();
+        pc.Driver(Path.Combine(pc.Root, FakePc.Curve), "r"); pc.Writes.Clear(); // woke from sleep
+        hw.SetDuty(Gpu, 0);
+        Assert.Equal(Flat(20), pc.Writes);
+        pc.Writes.Clear();
+        hw.RestoreDefault(Gpu);
+        Assert.Equal(CurveAuto, pc.Writes);
+        Assert.False(hw.Holding);
+        PwmUntouched(pc);
+    }
+
+    [Fact]
+    public void TakingTheCardTurnsItsFanStopOffAndGivingItBackRestoresIt()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13, overdrive: true, zeroRpm: true);
+        var hw = new LinuxBackend(pc.Root, write: pc.Driver);
+        hw.SetDuty(Gpu, 100);
+        Assert.Equal([.. ZeroOff, .. Flat(100)], pc.Writes);
+        pc.Writes.Clear();
+        hw.SetDuty(Gpu, 100);
+        Assert.Empty(pc.Writes);
+        pc.Driver(Path.Combine(pc.Root, FakePc.ZeroRpm), "r"); pc.Writes.Clear(); // only this was reset
+        hw.SetDuty(Gpu, 100);
+        Assert.Equal(ZeroOff, pc.Writes);
+        pc.Writes.Clear();
+        hw.FailSafe();
+        Assert.Equal([.. CurveAuto, .. ZeroAuto], pc.Writes);
+        Assert.False(hw.Holding);
+        pc.Writes.Clear();
+        hw.SetDuty(Gpu, 100);
+        hw.Dispose();
+        Assert.Equal([.. ZeroOff, .. Flat(100), .. CurveAuto, .. ZeroAuto], pc.Writes);
+        PwmUntouched(pc);
+    }
+
+    [Fact]
+    public void ACurveThatWasNotCommittedIsWrittenAgain()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13, overdrive: true);
+        var refuse = true;
+        using var hw = new LinuxBackend(pc.Root, write: (p, v) => { if (refuse && v == "c") throw new IOException("Invalid argument"); pc.Driver(p, v); });
+        Assert.Throws<IOException>(() => hw.SetDuty(Gpu, 50));
+        Assert.True(hw.Holding);
+        refuse = false;
+        pc.Writes.Clear();
+        hw.SetDuty(Gpu, 50); // the file already reads back 50 %
+        Assert.Equal(Flat(50), pc.Writes);
+    }
+
+    [Fact]
+    public void ACurveThatCannotBeResetGoesToFullSpeed()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13, overdrive: true, zeroRpm: true);
+        var refuse = true;
+        using var hw = new LinuxBackend(pc.Root, write: (p, v) =>
+        {
+            if (refuse && v == "r" && p.EndsWith("fan_curve")) throw new IOException("Invalid argument");
+            pc.Driver(p, v);
+        });
+        hw.SetDuty(Gpu, 30);
+        pc.Writes.Clear();
+        Assert.Throws<IOException>(() => hw.RestoreDefault(Gpu));
+        Assert.Equal([.. Flat(100), .. ZeroAuto], pc.Writes);
+        Assert.True(hw.Holding);
+        refuse = false;
+        hw.FailSafe();
+        Assert.False(hw.Holding);
+    }
+
+    [Fact]
+    public void AFailingFanStopResetStillResetsTheCurve()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13, overdrive: true, zeroRpm: true);
+        var refuse = true;
+        using var hw = new LinuxBackend(pc.Root, write: (p, v) =>
+        {
+            if (refuse && v == "r" && p.EndsWith("fan_zero_rpm_enable")) throw new IOException("Invalid argument");
+            pc.Driver(p, v);
+        });
+        hw.SetDuty(Gpu, 30);
+        pc.Writes.Clear();
+        Assert.Throws<IOException>(() => hw.RestoreDefault(Gpu));
+        Assert.Equal(CurveAuto, pc.Writes);
+        Assert.True(hw.Holding);
+        refuse = false;
+    }
+
+    [Fact]
+    public void AKilledHelperResetsTheCardsFanCurveOnItsNextStart()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13, overdrive: true, zeroRpm: true);
+        var state = Path.Combine(pc.Root, "state");
+        new LinuxBackend(pc.Root, state: state, write: pc.Driver).SetDuty(Gpu, 30); // never disposed: killed
+        Assert.Equal(Gpu + "\t2\t0", File.ReadAllLines(state).Single());
+        pc.Writes.Clear();
+        using var again = new LinuxBackend(pc.Root, state: state, write: pc.Driver);
+        Assert.Equal([.. CurveAuto, .. ZeroAuto], pc.Writes);
+        Assert.False(again.Holding);
+        PwmUntouched(pc);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("OD_FAN_CURVE:\n0: 0C 0%\n")] // no ranges
+    [InlineData("OD_RANGE:\nFAN_CURVE(hotspot temp): 25C 100C\nFAN_CURVE(fan speed): 20% 100%\n")] // no points
+    public void AFanCurveThatCannotBeReadIsNotWritten(string text)
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13, overdrive: true, zeroRpm: true);
+        pc.Put(FakePc.Curve, text);
+        var hw = new LinuxBackend(pc.Root, write: pc.Driver);
+        Assert.Contains("fan_curve", Assert.Throws<IOException>(() => hw.SetDuty(Gpu, 50)).Message);
+        hw.Dispose();
+        Assert.Empty(pc.Writes);
+        PwmUntouched(pc);
+    }
+
+    [Fact]
+    public void ANewAmdCardWithoutOverdriveIsReadOnlyAndSaysWhy()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(13);
+        using var hw = new LinuxBackend(pc.Root);
+        Assert.False(hw.Fans.Single(f => f.Id == Gpu).Controllable);
+        Assert.Contains(hw.Diagnostics, d => d.Contains("overdrive") && d.Contains("docs/linux.md"));
+        Assert.Throws<ArgumentException>(() => hw.SetDuty(Gpu, 50));
+        PwmUntouched(pc);
+    }
+
+    [Fact]
+    public void ALockedAmdCardAloneIsNotCalledUncontrollable()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(14);
+        Directory.Delete(Path.Combine(pc.Root, "sys/class/hwmon/hwmon1"), true); // no board fans
+        using var hw = new LinuxBackend(pc.Root, canWrite: false);
+        Assert.Contains("overdrive", Assert.Single(hw.Diagnostics));
+    }
+
+    [Fact]
+    public void AnOlderAmdCardStillUsesPwm()
+    {
+        using var pc = new FakePc(amdGpu: true).AmdFan(11);
+        using var hw = new LinuxBackend(pc.Root);
+        Assert.DoesNotContain(hw.Diagnostics, d => d.Contains("overdrive"));
+        hw.SetDuty(Gpu, 100);
+        Assert.Equal(("255", "1"), (pc.Get(FakePc.Amd + "pwm1"), pc.Get(FakePc.Amd + "pwm1_enable")));
     }
 
     sealed class Clock : TimeProvider { public DateTimeOffset Now = DateTimeOffset.UnixEpoch; public override DateTimeOffset GetUtcNow() => Now; }

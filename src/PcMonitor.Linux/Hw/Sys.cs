@@ -11,10 +11,12 @@ static class Sys
         double.TryParse(Text(path), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v / scale : null;
 
     // One plain write: the kernel takes each write call as a whole value. FileMode.Open, since sysfs files cannot be created.
-    public static void Write(string path, int value)
+    public static void Write(string path, int value) => Write(path, value.ToString(CultureInfo.InvariantCulture));
+
+    public static void Write(string path, string value)
     {
         using var f = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 0);
         if (!path.StartsWith("/sys/")) f.SetLength(0); // plain files in tests
-        f.Write(System.Text.Encoding.ASCII.GetBytes(value.ToString(CultureInfo.InvariantCulture)));
+        f.Write(System.Text.Encoding.ASCII.GetBytes(value));
     }
 }
